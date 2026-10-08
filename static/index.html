@@ -847,6 +847,12 @@
       <a class="nav-item" data-page="domain-verify" onclick="showPage('domain-verify', this)">
         <i class="fa-solid fa-globe"></i> Domain Verification
       </a>
+      <a class="nav-item" data-page="payslip-check" onclick="showPage('payslip-check', this)">
+        <i class="fa-solid fa-file-invoice"></i> Payslip Check
+      </a>
+      <a class="nav-item" data-page="liveness" onclick="showPage('liveness', this)">
+        <i class="fa-solid fa-street-view"></i> Liveness Check
+      </a>
       <a class="nav-item" data-page="mandate" onclick="showPage('mandate', this)">
         <i class="fa-solid fa-file-signature"></i> Mandate
       </a>
@@ -1470,6 +1476,46 @@
         </button>
       </div>
       <div id="dv-result" style="margin-top:16px; display:none;"></div>
+    </div>
+
+    <!-- ═══════════ PAGE: Payslip Check ═══════════ -->
+    <div class="page" id="page-payslip-check">
+      <div class="page-header"><h2>Payslip Check</h2><p>Upload a salary slip PDF — checks metadata and edit traces, and gives an AI verdict on whether it's genuine</p></div>
+      <div class="card" style="max-width:760px;">
+        <div class="card-title"><div class="icon"><i class="fa-solid fa-file-invoice"></i></div> Check Payslip</div>
+        <div style="display:flex; gap:18px; flex-wrap:wrap; align-items:flex-start;">
+          <div style="flex:2; min-width:260px;">
+            <label class="fl" style="display:block; margin-bottom:7px;">Payslip PDF <span style="color:#dc2626;">*</span> <small style="color:#94a3b8; font-weight:400;">(one or several months)</small></label>
+            <input type="file" id="ps-file" class="fi" accept=".pdf,application/pdf" style="width:100%;" />
+          </div>
+          <div style="flex:1; min-width:200px;">
+            <label class="fl" style="display:block; margin-bottom:7px;">PDF Password <small style="color:#94a3b8; font-weight:400;">(if protected)</small></label>
+            <input type="password" id="ps-password" class="fi" autocomplete="off" style="width:100%;" />
+          </div>
+        </div>
+        <button class="btn btn-blue" id="ps-check-btn" onclick="checkPayslip()" style="width:100%; margin-top:18px;">
+          <i class="fa-solid fa-magnifying-glass btn-icon"></i> Check Payslip
+        </button>
+      </div>
+      <div id="ps-result" style="margin-top:16px; display:none; max-width:760px;"></div>
+    </div>
+
+    <!-- ═══════════ PAGE: Liveness Check ═══════════ -->
+    <div class="page" id="page-liveness">
+      <div class="page-header"><h2>Liveness Check</h2><p>Share this link with the customer to capture a live selfie with geo-tagged location</p></div>
+      <div class="card" style="max-width:760px;">
+        <div class="card-title"><div class="icon"><i class="fa-solid fa-street-view"></i></div> Customer Liveness Link</div>
+        <label class="fl" style="display:block; margin-bottom:7px;">Shareable Link</label>
+        <div style="display:flex; gap:10px; flex-wrap:wrap;">
+          <input type="text" id="lv-link" class="fi" value="https://reliable-torte-2d9163.netlify.app/" readonly onclick="this.select()" style="flex:1; min-width:260px;" />
+          <button class="btn btn-blue" style="max-width:140px; white-space:nowrap;" onclick="copyLivenessLink(this)"><i class="fa-solid fa-copy btn-icon"></i> Copy Link</button>
+          <a class="btn btn-green" id="lv-wa" target="_blank" rel="noopener" style="max-width:200px; white-space:nowrap; text-decoration:none;"><i class="fa-brands fa-whatsapp btn-icon"></i> Share on WhatsApp</a>
+          <a class="btn btn-amber" href="https://reliable-torte-2d9163.netlify.app/" target="_blank" rel="noopener" style="max-width:120px; white-space:nowrap; text-decoration:none;"><i class="fa-solid fa-up-right-from-square btn-icon"></i> Open</a>
+        </div>
+        <div style="margin-top:16px; padding:9px 14px; background:#eff6ff; border-left:3px solid #3b82f6; border-radius:8px; font-size:12.5px; color:#1e40af; line-height:1.6;">
+          <strong>How it works:</strong> The customer opens the link on their phone, allows camera and location access, and captures a live selfie. The photo is geo-tagged with their current location for verification.
+        </div>
+      </div>
     </div>
 
     <!-- ═══════════ PAGE: Mandate (eNACH) ═══════════ -->
@@ -4466,6 +4512,258 @@ async function checkMandateStatus() {
 
 document.getElementById('m-phone').addEventListener('input', function(e) { e.target.value = e.target.value.replace(/\D/g, ''); });
 document.getElementById('m-status-id').addEventListener('keydown', function(e) { if (e.key === 'Enter') checkMandateStatus(); });
+
+// ════════════ Payslip Check ════════════
+// Progress bar driven by the server's stage updates. While a slow stage (the AI calls) runs,
+// the bar creeps towards that stage's ceiling — never past it — so it doesn't look frozen.
+function payslipProgress(container) {
+  container.innerHTML =
+    '<div style="padding:14px 16px;background:#fff;border:1px solid #e2e8f0;border-radius:10px;">' +
+      '<div style="display:flex;justify-content:space-between;gap:12px;font-size:13px;color:#334155;margin-bottom:8px;">' +
+        '<span id="ps-stage" style="font-weight:600;"><i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>Uploading…</span>' +
+        '<span style="color:#64748b;white-space:nowrap;"><b id="ps-pct" style="color:#1e293b;">0%</b> · <span id="ps-time">0s</span></span>' +
+      '</div>' +
+      '<div style="height:10px;background:#e2e8f0;border-radius:999px;overflow:hidden;">' +
+        '<div id="ps-bar" style="height:100%;width:0;background:linear-gradient(90deg,#60a5fa,#2563eb);border-radius:999px;transition:width .25s ease;"></div>' +
+      '</div>' +
+    '</div>';
+  const bar = document.getElementById('ps-bar'), pct = document.getElementById('ps-pct');
+  const stage = document.getElementById('ps-stage'), time = document.getElementById('ps-time');
+  const t0 = Date.now();
+  let shown = 0, ceiling = 4;
+  const timer = setInterval(function() {
+    if (shown < ceiling - 0.5) shown += (ceiling - 0.5 - shown) * 0.03;
+    bar.style.width = shown + '%';
+    pct.textContent = Math.floor(shown) + '%';
+    time.textContent = Math.round((Date.now() - t0) / 1000) + 's';
+  }, 200);
+  return {
+    update: function(p) {
+      shown = Math.max(shown, p.pct);
+      ceiling = Math.max(p.upto, p.pct);
+      stage.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="color:#2563eb;margin-right:6px;"></i>' + esc(p.label);
+    },
+    stop: function() { clearInterval(timer); }
+  };
+}
+
+// POST the payslip with ?stream=1 and read NDJSON: progress lines, then one result line.
+// Upfront rejections (not a PDF, too big, 401) still come back as plain JSON.
+async function streamPayslipCheck(fd, onProgress) {
+  const res = await fetch('/api/payslip-check?stream=1', { method: 'POST', headers: authHeaders(), body: fd });
+  if (!res.body || (res.headers.get('Content-Type') || '').indexOf('ndjson') === -1) {
+    return { status: res.status, data: await res.json() };
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      if (msg.type === 'progress') onProgress(msg);
+      else if (msg.type === 'result') return { status: msg.status, data: msg.data };
+    }
+  }
+  throw new Error('Connection closed before the check finished — please try again.');
+}
+
+async function checkPayslip() {
+  const file = document.getElementById('ps-file').files[0];
+  const pwdEl = document.getElementById('ps-password');
+  const btn = document.getElementById('ps-check-btn');
+  const resultDiv = document.getElementById('ps-result');
+  if (!file) { alert('Select a payslip PDF.'); return; }
+
+  btn.disabled = true;
+  btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin btn-icon"></i> Checking...';
+  resultDiv.style.display = '';
+  const prog = payslipProgress(resultDiv);
+
+  const fd = new FormData();
+  fd.append('file', file);
+  fd.append('password', pwdEl.value);
+
+  try {
+    const out = await streamPayslipCheck(fd, prog.update);
+    prog.stop();
+    const d = out.data;
+    const res = { ok: out.status >= 200 && out.status < 300, status: out.status };
+    if (!res.ok || d.error) {
+      if (d.needs_password) pwdEl.focus();
+      if (d.not_payslip) {
+        resultDiv.innerHTML = '<div style="padding:14px 16px;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:10px;color:#991b1b;">' +
+          '<div style="font-weight:800;font-size:15px;"><i class="fa-solid fa-file-circle-xmark"></i> Not a payslip' +
+            (d.document_type ? ' <span style="margin-left:6px;background:#fee2e2;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700;text-transform:capitalize;">' + esc(d.document_type) + '</span>' : '') + '</div>' +
+          '<div style="margin-top:6px;font-size:13px;line-height:1.5;">' + esc(d.error) + '</div></div>';
+        return;
+      }
+      resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;"><i class="fa-solid fa-circle-xmark"></i> ' + esc(d.error || ('Check failed (HTTP ' + res.status + ')')) + '</div>';
+      return;
+    }
+
+    const themes = {
+      GENUINE:       { bg:'#f0fdf4', bd:'#bbf7d0', fg:'#065f46', ic:'fa-circle-check',         label:'Genuine',       risk:'Low risk' },
+      NEEDS_REVIEW:  { bg:'#eff6ff', bd:'#bfdbfe', fg:'#1e40af', ic:'fa-user-check',           label:'Needs Review',  risk:'Medium risk' },
+      PROBABLY_FAKE: { bg:'#fffbeb', bd:'#fde68a', fg:'#92400e', ic:'fa-circle-exclamation',   label:'Probably Fake', risk:'High risk' },
+      FAKE:          { bg:'#fef2f2', bd:'#fecaca', fg:'#991b1b', ic:'fa-triangle-exclamation', label:'Fake',          risk:'Very high risk' }
+    };
+    const theme = themes[d.verdict] || themes.PROBABLY_FAKE;
+    const ai = d.ai;
+    const m = d.metadata || {};
+    const dash = function(v) { return (v === null || v === undefined || v === '') ? '<span style="color:#94a3b8;">—</span>' : esc(v); };
+    function section(title) {
+      return '<div style="margin-top:16px;padding-bottom:4px;border-bottom:1px solid ' + theme.bd + ';font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.6px;color:' + theme.fg + ';">' + title + '</div>';
+    }
+    function row(label, value) {
+      return '<tr><td style="padding:5px 0;color:#475569;font-weight:600;width:150px;vertical-align:top;font-size:13px;">' + label + '</td><td style="padding:5px 0;color:#1e293b;font-weight:700;font-size:13px;word-break:break-word;">' + value + '</td></tr>';
+    }
+    function list(items, icon, color) {
+      return '<ul style="margin:8px 0 0;padding:0;list-style:none;">' + items.map(function(t) {
+        return '<li style="font-size:13px;color:#334155;line-height:1.5;margin-bottom:5px;"><i class="fa-solid ' + icon + '" style="color:' + color + ';margin-right:7px;"></i>' + esc(t) + '</li>';
+      }).join('') + '</ul>';
+    }
+    const chipStyle = {
+      pass: { b:'#dcfce7', t:'#065f46', i:'fa-check' },
+      warn: { b:'#fef3c7', t:'#92400e', i:'fa-triangle-exclamation' },
+      fail: { b:'#fee2e2', t:'#991b1b', i:'fa-xmark' },
+      review: { b:'#dbeafe', t:'#1e40af', i:'fa-lock-open' }
+    };
+
+    let html = '<div style="padding:16px;background:' + theme.bg + ';border:1px solid ' + theme.bd + ';border-radius:10px;">';
+    html += '<div style="font-weight:800;color:' + theme.fg + ';font-size:16px;"><i class="fa-solid ' + theme.ic + '"></i> ' + theme.label +
+            ' <span style="font-size:12px;font-weight:700;background:' + theme.bd + ';padding:2px 8px;border-radius:999px;margin-left:4px;">' + theme.risk + '</span>' +
+            (ai ? ' <span style="font-size:12px;font-weight:600;opacity:.8;">· AI confidence ' + esc(ai.confidence) + '</span>' : '') + '</div>';
+    if (ai && ai.summary) html += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + esc(ai.summary) + '</div>';
+
+    // Unlocked / re-saved payslip: explain why it needs review and how to clear it
+    if (d.unlocked) {
+      const u = d.unlocked;
+      const how = u.printed ? 'printed to PDF (' + esc(u.tool) + ')' : u.tool ? 're-saved with <b>' + esc(u.tool) + '</b>' : 're-saved';
+      const net = (d.payslips && d.payslips[0] && d.payslips[0].net_pay) ? fmt(d.payslips[0].net_pay) : 'the net pay';
+      html += '<div style="margin-top:12px;padding:12px 14px;background:#fff;border:1px solid #bfdbfe;border-left:4px solid #2563eb;border-radius:8px;font-size:13px;color:#1e293b;line-height:1.55;">' +
+        '<div style="font-weight:800;color:#1e40af;margin-bottom:4px;"><i class="fa-solid fa-lock-open"></i> Why this needs review</div>' +
+        'This PDF was ' + how + (u.filename_hint ? ' and its file name says it was unlocked' : '') + '. Removing a password this way erases the original file details — which payroll software created it and when — so the file itself can\'t be verified. ' +
+        (d.verdict === 'NEEDS_REVIEW' ? 'The salary figures, PF/TDS rules and attendance were still checked and look fine.' : 'Other problems were also found — see the checks below.') +
+        '<div style="font-weight:700;margin-top:8px;">To clear it:</div>' +
+        '<ol style="margin:4px 0 0 18px;padding:0;">' +
+          '<li>Ask for the <b>original password-protected PDF</b> and upload it with its password.</li>' +
+          '<li>Match <b>' + net + '</b> with the salary credit in the bank statement.</li>' +
+          '<li>Verify the UAN on EPFO (button below).</li>' +
+        '</ol></div>';
+    }
+    if (d.ai_error) html += '<div style="margin-top:10px;padding:8px 12px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;font-size:12px;color:#92400e;"><i class="fa-solid fa-robot"></i> AI review unavailable (' + esc(d.ai_error) + ') — verdict is from file checks only.</div>';
+
+    if (ai && ai.red_flags && ai.red_flags.length) html += section('Red Flags') + list(ai.red_flags, 'fa-flag', '#dc2626');
+    if (ai && ai.positives && ai.positives.length) html += section('Looks Fine') + list(ai.positives, 'fa-check', '#16a34a');
+
+    html += section('Checks');
+    html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
+    (d.checks || []).forEach(function(c) {
+      const s = chipStyle[c.status] || chipStyle.warn;
+      html += '<tr><td style="padding:6px 0;width:150px;vertical-align:top;"><span style="display:inline-flex;align-items:center;gap:5px;background:' + s.b + ';color:' + s.t + ';padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;"><i class="fa-solid ' + s.i + '"></i>' + esc(c.label) + '</span></td>' +
+              '<td style="padding:6px 0;font-size:13px;color:#1e293b;line-height:1.45;">' + esc(c.detail) + '</td></tr>';
+    });
+    html += '</table>';
+
+    // UAN / PF number — read from the PDF text, so shown in every mode
+    const ids = d.ids || {};
+    function idChip(ok, okText, badText) {
+      const s = ok === true ? chipStyle.pass : ok === false ? chipStyle.fail : chipStyle.warn;
+      return ' <span style="display:inline-flex;align-items:center;gap:4px;background:' + s.b + ';color:' + s.t + ';padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;margin-left:6px;"><i class="fa-solid ' + s.i + '"></i>' + (ok === true ? okText : badText) + '</span>';
+    }
+    html += section('UAN & PF Number');
+    html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
+    html += row('UAN', ids.uan
+      ? esc(ids.uan) + idChip(ids.uan_valid, '12 digits', ids.uan.length + ' digits — invalid') +
+        (ids.uan_valid ? ' <button type="button" onclick="verifyPayslipUan(\'' + ids.uan + '\')" style="margin-left:8px;border:1px solid #93c5fd;background:#eff6ff;color:#1e40af;border-radius:6px;padding:2px 9px;font-size:11.5px;font-weight:700;cursor:pointer;"><i class="fa-solid fa-magnifying-glass"></i> Verify on EPFO</button>' : '')
+      : dash(null) + idChip(null, '', 'Not on payslip'));
+    html += row('PF number', ids.pf_number ? esc(ids.pf_number) + idChip(true, 'Present', '') : dash(null) + idChip(null, '', 'Not on payslip'));
+    html += '</table>';
+
+    const slips = d.payslips || [];
+    if (slips.length) {
+      const p = slips[0];
+      const inr = function(v) { return v ? '₹' + Math.round(v).toLocaleString('en-IN') : '<span style="color:#94a3b8;">—</span>'; };
+      html += section('Payslip' + (slips.length > 1 ? 's (' + slips.length + ' months)' : ''));
+      html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
+      html += row('Employer', dash(p.employer_name));
+      html += row('Employee', dash(p.employee_name));
+      html += row('Employee ID', dash(p.employee_id));
+      html += row('Designation', dash(p.designation));
+      html += '</table>';
+      html += '<table style="width:100%;border-collapse:collapse;margin-top:10px;font-size:12.5px;">';
+      html += '<tr style="color:#475569;text-align:right;"><th style="text-align:left;padding:4px 0;">Month</th><th>Days paid</th><th>Gross</th><th>Basic + DA</th><th>HRA</th><th>PF</th><th>TDS</th><th>Net pay</th><th>In words</th></tr>';
+      slips.forEach(function(s) {
+        const wordsBad = s.net_pay_in_words_value && Math.abs(s.net_pay_in_words_value - s.net_pay) > 1;
+        const share = s.wage_share ? ' <span style="color:#64748b;font-size:11px;">(' + Math.round(s.wage_share * 100) + '%)</span>' : '';
+        const days = s.paid_days
+          ? esc(s.paid_days) + (s.total_days ? ' / ' + esc(s.total_days) : '') + (s.lop_days ? ' <span style="color:#92400e;font-size:11px;">(' + esc(s.lop_days) + ' LOP)</span>' : '')
+          : '<span style="color:#991b1b;font-weight:700;">Not printed</span>';
+        html += '<tr style="text-align:right;color:#1e293b;"><td style="text-align:left;padding:4px 0;font-weight:700;">' + dash(s.pay_month) + '</td>' +
+                '<td>' + days + '</td>' +
+                '<td>' + inr(s.gross) + '</td><td>' + inr(s.basic + (s.da || 0)) + share + '</td><td>' + inr(s.hra) + '</td>' +
+                '<td>' + inr(s.pf) + '</td><td>' + inr(s.tds) + '</td>' +
+                '<td style="font-weight:700;">' + inr(s.net_pay) + '</td>' +
+                '<td style="' + (wordsBad ? 'color:#991b1b;font-weight:700;' : '') + '">' + inr(s.net_pay_in_words_value) + '</td></tr>';
+      });
+      html += '</table>';
+    }
+
+    html += section('PDF Metadata');
+    html += '<table style="width:100%;border-collapse:collapse;margin-top:4px;">';
+    html += row('Producer', dash(m.producer));
+    html += row('Creator', dash(m.creator));
+    if (m.xmp_tools) html += row('XMP tool history', dash(m.xmp_tools.join(', ')));
+    html += row('Author', dash(m.author));
+    html += row('Title', dash(m.title));
+    html += row('Created', dash(m.created));
+    html += row('Modified', dash(m.modified));
+    html += row('Pages', dash(m.pages));
+    html += row('PDF version', dash(m.pdf_version));
+    html += row('Password protected', m.encrypted ? 'Yes' : 'No');
+    html += row('Times saved', dash(m.saves));
+    html += row('Fonts', dash((m.fonts || []).join(', ')));
+    html += row('File size', dash(m.size_kb + ' KB'));
+    html += '</table>';
+
+    html += '</div>';
+    resultDiv.innerHTML = html;
+  } catch (e) {
+    resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Error: ' + esc(e.message) + '</div>';
+  } finally {
+    prog.stop();
+    btn.disabled = false;
+    btn.innerHTML = '<i class="fa-solid fa-magnifying-glass btn-icon"></i> Check Payslip';
+  }
+}
+
+// Open Employment Verification with the payslip's UAN filled in (Cashfree call is paid — user clicks Verify)
+function verifyPayslipUan(uan) {
+  showPage('employment-verify', document.querySelector('.nav-item[data-page="employment-verify"]'));
+  switchEmpMode('uan');
+  const input = document.getElementById('emp-input');
+  input.value = uan;
+  input.focus();
+}
+
+// ════════════ Liveness Check ════════════
+const LIVENESS_LINK = 'https://reliable-torte-2d9163.netlify.app/';
+document.getElementById('lv-wa').href = 'https://wa.me/?text=' + encodeURIComponent(
+  'Hello! To complete your loan verification, please open this link on your phone and capture a live selfie (allow camera and location access when asked): ' + LIVENESS_LINK);
+function copyLivenessLink(btn) {
+  navigator.clipboard.writeText(LIVENESS_LINK).then(() => {
+    const orig = btn.innerHTML;
+    btn.innerHTML = '<i class="fa-solid fa-check btn-icon"></i> Copied!';
+    setTimeout(() => { btn.innerHTML = orig; }, 1500);
+  }).catch(() => { const inp = document.getElementById('lv-link'); inp.select(); document.execCommand('copy'); });
+}
 </script>
 
 <script src="https://unpkg.com/html2canvas@1.4.1/dist/html2canvas.min.js"></script>

@@ -8,6 +8,7 @@ credit_desk/
 ├── app.py               ← FastAPI backend (all routes)
 ├── database.py           ← PostgreSQL database operations
 ├── scoring.py            ← Credit scoring engine
+├── payslip_check.py      ← Payslip PDF fraud check (forensics + Gemini)
 ├── requirements.txt      ← Python dependencies
 ├── .env                  ← Environment variables
 ├── test.py               ← AA API test script
@@ -28,6 +29,13 @@ Create a `.env` file with:
 AA_agf_username=<your_finsense_username>
 AA_agf_password=<your_finsense_password>
 DATABASE_URL=<your_postgresql_url>
+
+# Payslip Check (optional — without a key the verdict comes from file checks only)
+GEMINI_API_KEY=<from aistudio.google.com>
+GEMINI_MODEL=gemini-3.8-flash                # falls back to gemini-3.5-flash-lite when busy
+GEMINI_SEND_PDF=0                            # 0 = Gemini gets only the salary lines, names/IDs removed (free tier OK).
+                                             # 1 = Gemini gets the whole PDF (adds a visual check). Set to 1 ONLY
+                                             # after enabling billing — the free tier forbids personal data.
 ```
 
 ### 3. Start the server
@@ -48,6 +56,7 @@ http://localhost:5000/docs
 ## Key Features
 
 - **Loan Calculator** — Compute interest, GST, processing fees, and total repayment
+- **Payslip Check** — Upload a payslip PDF (one or several months); first confirms it really is a payslip (bank statements, Form 16, offer letters, salary certificates, invoices are rejected), then checks metadata, editing tools, edit dates, overlays and fonts, finds the UAN (must be 12 digits) and PF number, then gives a GENUINE / NEEDS_REVIEW / PROBABLY_FAKE / FAKE verdict (unlocked or re-saved payslips with clean figures get NEEDS_REVIEW — medium risk — because the original file details are gone). It also re-checks gross/deductions/net pay, net pay in words and Indian payroll rules — Labour Codes 50% wage rule, HRA 40–50% of basic, PF 12% with the ₹15,000 → ₹25,000 ceiling (17 Sep 2026), ESI ₹21,000 / 0.75%, PT ≤ ₹2,500/yr, TDS mandatory above ₹12.75 lakh/yr, and (credit policy) PF required on gross above ₹1 lakh/month; attendance — paid / total / LOP days must be printed, fit the month, and LOP must reduce pay. Salary lines are sent with names/IDs removed (full PDF only with `GEMINI_SEND_PDF=1`). Rules live as constants at the top of `payslip_check.py`
 - **Account Aggregator Integration** — Fetch encrypted bank statements via Finsense AA API (consent flow, FI request, data parsing)
 - **Credit Scoring** — Weighted scoring model with income-bracket-based thresholds (CIBIL, EMI count, bounce count, residence type, etc.)
 - **Customer Insights** — Search loan history across multiple products by PAN, name, or mobile; calculate behavior scores from disbursement & collection data

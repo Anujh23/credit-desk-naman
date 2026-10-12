@@ -15,6 +15,7 @@ which must be set only after billing is enabled on the Google project.
 import base64
 import calendar
 import io
+import itertools
 import json
 import math
 import os
@@ -70,8 +71,8 @@ PF_NUM_RE = re.compile(r"\b(?:E\.?P\.?F|P\.?F)\.?\s*(?:A/?C|Account|Acct\.?)?\s*
 # ─── Redaction: what may leave the server on the free tier ───
 # Lines carrying identity fields are dropped whole
 IDENTITY_LINE = re.compile(
-    r"\b(name|employee\s*(id|code|no)|emp\.?\s*(id|code|no)|staff\s*(id|no)|pan|uan|"
-    r"(e?pf|p\.f\.)\s*(no|number|a/?c|account|member)|pension\s*(no|number|id)|esic?\s*(no|number|ip)|ip\s*no|bank|a/?c\s*no|account|"
+    r"\b(name|employee\s*(id|code|no)|emp\.?\s*(id|code|no)|(staff|person|associate|member|candidate)\s*(id|no|code)|pan|uan|"
+    r"(e?pf|p\.f\.)\s*(no|number|a/?c|account|member)|pension\s*(no|number|id)|esic?\s*(no|number|ip)|ip\s*no|bank|a/?c\s*no|account|code|"
     r"ifsc|aadhaa?r|address|dob|date\s*of\s*(birth|joining)|doj|father|spouse|e-?mail|mobile|phone|contact)\b", re.I)
 # Only lines with salary words (or bare amounts) are kept
 PAYROLL_LINE = re.compile(
@@ -82,7 +83,12 @@ PAYROLL_LINE = re.compile(
 AMOUNT_LINE = re.compile(r"[\d\s,.\-₹:()/]+")
 # Any line carrying a rupee amount is a salary/tax line (identity lines are dropped first) —
 # label words vary too much ("Skill Proficiency Allow.") to rely on keywords alone
-MONEY = re.compile(r"\d[\d,]*\.\d{2}\b")
+MONEY = re.compile(r"\d[\d,]*\.\d{2}\b|\b\d{1,3}(?:,\d{2,3})+\b")  # 1,234.50 or Indian-grouped 1,11,424
+# Salary labels that happen to contain an identity word ("Mobile & Internet Allowance", "Bank Loan Deduction")
+SALARY_LABEL = re.compile(r"allowance|\ballow\b|reimb|deduction|recovery|bonus|incentive|arrear|\bbill\b|insurance|premium", re.I)
+# Codes mixing letters and digits (employee codes, member IDs) — masked before anything is sent
+ALNUM_ID = re.compile(r"\b(?=[A-Za-z0-9-]*\d)(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9-]{5,}\b")
+MONTH_TOKEN = re.compile(r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*-?\d{2,4}", re.I)
 # PF numbers from exempted PF trusts (e.g. "EPF Trust-GN/GGN/5572/362628") don't follow the EPFO label layout
 PF_SLASH_RE = re.compile(r"\b([A-Z]{2}/[A-Z]{3}/\d{1,7}(?:/\d{1,3})?/\d{1,7})\b")
 NAME_STOPWORDS = {"employee", "name", "mr", "mrs", "ms", "shri", "smt", "dr", "the"}
@@ -114,7 +120,12 @@ DOC_TYPES = {
 _NEXT_LABEL = (r"(?:emp(?:loyee)?\.?\s*(?:code|id|no|name)|staff\s*(?:id|no)|name|designation|department|dept|grade|"
                r"location|branch|pan|uan|e?pf\s*(?:no|a/?c|account)|esic?\s*(?:no|ip)|bank|a/?c\s*no|ifsc|"
                r"date\s*of\s*(?:joining|birth)|doj|dob|gender|days|month|mobile|phone|e-?mail)")
-LABEL_VALUE = r"{label}\s*[:\-–]\s*(.+?)(?=\s{{2,}}|\s+" + _NEXT_LABEL.replace("{", "{{").replace("}", "}}") + r"\s*[:\-–]|$)"
+# Separator is ":" / "-", or (in layout text) a gap of 2+ spaces between label and value columns
+LABEL_VALUE = r"{label}(?:\s*[:\-–]\s*|\s{{2,}})(.+?)(?=\s{{2,}}|\s+" + _NEXT_LABEL.replace("{", "{{").replace("}", "}}") + r"\s*[:\-–]|$)"
+# "Name" only at the start of a line or column, so "Bank Name" / "Father's Name" aren't read as the employee
+NAME_LABEL = r"(?:^|(?<=\s\s))(?:employee\s*|emp\.?\s*)?name"
+# Report generators that never record creation dates — a missing date is normal for them
+REPORT_TOOLS = ["crystal", "jasper", "reporting services", "ssrs", "birt", "bi publisher", "stimulsoft", "telerik", "devexpress"]
 
 
 # ─── Producer / creator signatures ───────────────────────────
@@ -134,7 +145,7 @@ EDITOR_TOOLS = [
 # original metadata, so the file's origin can't be verified -> NEEDS_REVIEW, not fake
 UNLOCK_TOOLS = [
     "ilovepdf", "smallpdf", "sejda", "sodapdf", "soda pdf", "pdf24", "online2pdf",
-    "pdfcandy", "pdf candy", "lightpdf", "hipdf", "pdfgear", "qpdf", "pdftk", "unlock",
+    "pdfcandy", "pdf candy", "lightpdf", "hipdf", "pdfgear", "pdf2go", "qpdf", "pdftk", "unlock",
 ]
 # Small employers genuinely make payslips in these — so only a warning
 OFFICE_TOOLS = [
@@ -196,9 +207,18 @@ def find_ids(text: str) -> dict:
     return {"uan": uan, "pf_number": m.group(1).strip() if m else None}
 
 
+LABEL_WORDS = {"pay", "period", "paid", "days", "date", "name", "employee", "emp", "id", "code", "designation", "department",
+               "month", "location", "bank", "account", "no", "number", "uan", "pan", "lop", "doj", "joining", "gender", "grade",
+               "band", "branch", "ifsc", "esi", "pf", "of", "a/c", "&"}
+
+
 def _label_value(text: str, label: str) -> str | None:
-    m = re.search(LABEL_VALUE.format(label=label), text, re.I | re.M)
-    return m.group(1).strip() if m else None
+    """Value printed after a label — but never another label (table headers put labels side by side)."""
+    for m in re.finditer(LABEL_VALUE.format(label=label), text, re.I | re.M):
+        v = m.group(1).strip()
+        if v and not all(w.lower().strip(":.") in LABEL_WORDS for w in v.split()):
+            return v
+    return None
 
 
 COMPANY_RE = re.compile(r"\b(ltd|limited|pvt|private|llp|inc|corporation)\b", re.I)
@@ -220,18 +240,46 @@ def page_header(text: str) -> dict:
     Expects layout-preserving text so labels and values stay on one line."""
     return {
         "employer_name": _employer(text),
-        "employee_name": _label_value(text, r"(?:employee\s*|emp\.?\s*)?name"),
+        "employee_name": _label_value(text, NAME_LABEL),
         "employee_id": _label_value(text, r"(?:employee|emp\.?|staff)\s*(?:id|code|no\.?)"),
         "designation": _label_value(text, r"designation"),
         **find_ids(text),
     }
 
 
+SEGMENT = re.compile(r"\S+(?: \S+)*")  # a column in layout text: words separated by single spaces
+
+
+def _blank_value_rows(text: str) -> str:
+    """Table-style payslips print labels in one row and the values in the row below
+    ("EMPLOYEE NAME   EMPLOYEE ID" over "<name>   <id>"). Blank the values sitting under
+    identity labels, by column position, so they can't reach the AI."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines[:-1]):
+        segs = list(SEGMENT.finditer(line))
+        if len(segs) < 2 or re.search(r"\d", line):  # a header row holds labels only
+            continue
+        cols = [(s.start(), segs[k + 1].start() if k + 1 < len(segs) else len(line) + 40)
+                for k, s in enumerate(segs) if IDENTITY_LINE.search(s.group()) and not SALARY_LABEL.search(s.group())]
+        j = next((j for j in range(i + 1, min(i + 3, len(lines))) if lines[j].strip()), None)
+        if not cols or j is None or IDENTITY_LINE.search(lines[j]):
+            continue
+        row = list(lines[j])
+        for a, b in cols:
+            row[a:min(b, len(row))] = " " * max(0, min(b, len(row)) - a)
+        lines[j] = "".join(row)
+    return "\n".join(lines)
+
+
 def redact_for_ai(text: str) -> str:
-    """Keep only salary lines; drop identity lines and mask anything that identifies the person."""
+    """Keep only salary lines; drop identity fields and mask anything that identifies the person.
+
+    Works per column: in layout text a row like "Name   <value>   Payable Days   31.00"
+    loses only the name pair, so the attendance on the same row still reaches the AI."""
+    text = _blank_value_rows(text)
     names = set()
-    for v in re.findall(LABEL_VALUE.format(label=r"name"), text, re.I | re.M):
-        names |= {w for w in re.findall(r"[A-Za-z]{3,}", v) if w.lower() not in NAME_STOPWORDS}
+    for v in re.findall(LABEL_VALUE.format(label=NAME_LABEL), text, re.I | re.M):
+        names |= {w for w in re.findall(r"[A-Za-z]{3,}", v) if w.lower() not in NAME_STOPWORDS | LABEL_WORDS}
     kept, skip_next = [], False
     for line in text.splitlines():
         line = line.strip()
@@ -240,9 +288,24 @@ def redact_for_ai(text: str) -> str:
         if skip_next:  # value printed on the line after its "Label:"
             skip_next = False
             continue
-        if IDENTITY_LINE.search(line):
-            skip_next = bool(re.search(r"[:\-–]\s*$", line))
+        segs = re.split(r"\s{2,}", line)
+        out, drop_next = [], False
+        for seg in segs:
+            if not seg.strip(" :-–/|"):  # a lone ":" column belongs to the label before it
+                continue
+            if drop_next and not PAYROLL_LINE.search(seg):  # the identity label's value column
+                drop_next = False
+                continue
+            drop_next = False
+            if IDENTITY_LINE.search(seg) and not SALARY_LABEL.search(seg):
+                # A bare label ("Name", "PAN :") has its value in the next column
+                drop_next = not re.search(r"[\d@]", seg) and len(seg.split()) <= 5
+                continue
+            out.append(seg)
+        if not out:
+            skip_next = len(segs) == 1 and bool(re.search(r"[:\-–]\s*$", line))
             continue
+        line = "  ".join(out)
         if PAYROLL_LINE.search(line) or AMOUNT_LINE.fullmatch(line) or MONEY.search(line):
             kept.append(line)
     out = "\n".join(kept)
@@ -253,6 +316,7 @@ def redact_for_ai(text: str) -> str:
     out = re.sub(r"\b\d{4}\s\d{4}\s\d{4}\b", "[ID]", out)
     out = re.sub(r"(?<![\d,.])\d{9,}(?![\d,.])", "[ID]", out)  # account / UAN / Aadhaar / phone, not amounts
     out = PF_SLASH_RE.sub("[ID]", out)                           # PF numbers that slipped past the line filter
+    out = ALNUM_ID.sub(lambda m: m.group(0) if MONTH_TOKEN.fullmatch(m.group(0)) else "[ID]", out)  # employee codes
     out = re.sub(r"\b[A-Z]{5}\d{17}\b", "[ID]", out)
     return out
 
@@ -422,6 +486,7 @@ def pdf_forensics(pdf_bytes: bytes, reader: PdfReader, filename: str = "") -> di
     editor = _match(tools, EDITOR_TOOLS)
     office = _match(tools, OFFICE_TOOLS)
     payroll = _match(tools, PAYROLL_TOOLS)
+    report = _match(tools, REPORT_TOOLS)
     resaver = _match(tools, UNLOCK_TOOLS) or _match(tools, PRINT_TOOLS)
     name_hint = bool(re.search(r"unlock|decrypt|unprotect|no[_\- ]?pass|without[_\- ]?pass", filename, re.I))
     unlocked = None
@@ -429,6 +494,10 @@ def pdf_forensics(pdf_bytes: bytes, reader: PdfReader, filename: str = "") -> di
         checks.append(_check("tool", "Software", "fail", f"Made with a payslip generator ({generator}) — not issued by an employer."))
     elif editor:
         checks.append(_check("tool", "Software", "fail", f"Made or re-saved with a PDF/design editor ({editor}) — payroll systems don't use this."))
+    elif office:
+        # The authoring app matters more than an online converter it later passed through
+        via = f", then converted with {next((t for t in (producer, creator) if resaver in t.lower()), resaver)}" if resaver else ""
+        checks.append(_check("tool", "Software", "warn", f"Made in an office app ({office}{via}) — small employers do this, but so do fakes. Match net pay with the salary credit in the bank statement."))
     elif resaver or (name_hint and not producer and not creator):
         # Show the tool as the PDF names it ("iLovePDF"), not our lowercase match
         shown = next((t for t in (producer, creator) if resaver and resaver in t.lower()), resaver)
@@ -437,10 +506,10 @@ def pdf_forensics(pdf_bytes: bytes, reader: PdfReader, filename: str = "") -> di
         checks.append(_check("tool", "Unlocked / re-saved", "review",
                              f"The file was {how}{' and its name says it was unlocked' if name_hint else ''} — usually done to remove the password. "
                              "That erases the original PDF details (which software made it, and when), so the file's origin can't be verified."))
-    elif office:
-        checks.append(_check("tool", "Software", "warn", f"Made in an office app ({office}) — small employers do this, but so do fakes. Match net pay with the salary credit in the bank statement."))
     elif payroll:
         checks.append(_check("tool", "Software", "pass", f"Generated by payroll software ({payroll})."))
+    elif report:
+        checks.append(_check("tool", "Software", "pass", f"Generated by a report system ({producer or creator}) — typical of payroll exports."))
     elif not producer and not creator:
         checks.append(_check("tool", "Software", "warn", "No producer/creator in metadata — often stripped by editing tools."))
     else:
@@ -460,6 +529,8 @@ def pdf_forensics(pdf_bytes: bytes, reader: PdfReader, filename: str = "") -> di
         checks.append(_check("dates", "Dates", "fail", f"Modified {int(gap_h // 24)} day(s) after it was created — edited after it was generated."))
     elif gap_h > 1:
         checks.append(_check("dates", "Dates", "warn", f"Modified {int(gap_h)} hour(s) after creation — may have been edited."))
+    elif not created and report:
+        checks.append(_check("dates", "Dates", "pass", f"No dates recorded — normal for {producer or creator} exports."))
     elif not created:
         checks.append(_check("dates", "Dates", "warn", "No creation date in metadata."))
     else:
@@ -513,6 +584,21 @@ def _month_label(ym: str | None) -> str:
         return ym or "?"
 
 
+def _fix_crossed_columns(items: list[dict], gross: float) -> list[dict] | None:
+    """Payslips with Standard and Actual columns can come out of PDF text in a jumbled order,
+    and the AI may take the standard figure for some rows. Try each row's two printed values;
+    return the rows using the combination that adds up to the printed gross, else None.
+    Only printed numbers are used and no row is dropped, so an invented allowance still fails."""
+    options = [sorted({i.get("amount") or 0} | ({i["standard"]} if i.get("standard") else set())) for i in items]
+    if len(items) > 12 or all(len(o) == 1 for o in options):
+        return None
+    for combo in itertools.product(*options):
+        if abs(sum(combo) - gross) <= 2:
+            return [{**i, "amount": v, "standard": max(i.get("standard") or 0, i.get("amount") or 0)}
+                    for i, v in zip(items, combo)]
+    return None
+
+
 def _payslip_checks(slips: list[dict], created: datetime | None) -> tuple[list[dict], list[dict]]:
     """Python re-does every sum on the payslip — an edited amount breaks at least one."""
     if not slips:
@@ -527,6 +613,8 @@ def _payslip_checks(slips: list[dict], created: datetime | None) -> tuple[list[d
         m = _month_label(s.get("pay_month"))
         earn, ded = s.get("earnings") or [], s.get("deductions") or []
         gross_p, ded_p, net = s.get("gross_earnings") or 0, s.get("total_deductions") or 0, s.get("net_pay") or 0
+        if gross_p and earn and abs(_total(earn) - gross_p) > 2:
+            earn = _fix_crossed_columns(earn, gross_p) or earn
         e_sum, d_sum = _total(earn), _total(ded)
         gross, total_ded = gross_p or e_sum, ded_p or d_sum
         basic, da, hra = _total(earn, {"BASIC"}), _total(earn, {"DA"}), _total(earn, {"HRA"})
@@ -627,6 +715,14 @@ def _payslip_checks(slips: list[dict], created: datetime | None) -> tuple[list[d
         elif lop and total_days and abs(total_days - lop - paid) > 0.5:
             found["days"].append(("warn", f"{m}: paid {paid:g} + LOP {lop:g} days doesn't equal total {total_days:g}"))
 
+        # With unpaid days, earned Basic = full-month Basic × paid days / total days (calendar or working)
+        std_basic = sum(max(i.get("standard") or 0, i.get("amount") or 0) for i in earn if i.get("type") == "BASIC" and i.get("standard"))
+        if paid and total_days and paid < total_days and std_basic and basic:
+            expected = [std_basic * paid / d for d in {total_days, month_days}]
+            if all(abs(basic - x) > max(2, 0.01 * std_basic) for x in expected):
+                found["days"].append(("warn", f"{m}: {paid:g} of {total_days:g} days paid, so Basic should be about "
+                                              f"{_inr(expected[0])} (full-month {_inr(std_basic)}), but it shows {_inr(basic)}"))
+
         summary.append({
             "pay_month": s.get("pay_month"), "employer_name": s.get("employer_name"),
             "employee_name": s.get("employee_name"), "employee_id": s.get("employee_id"),
@@ -650,9 +746,11 @@ def _payslip_checks(slips: list[dict], created: datetime | None) -> tuple[list[d
             vals = {(s.get(field) or "").strip().lower() for s in slips} - {""}
             if len(vals) > 1:
                 found["consistency"].append(("warn", f"{label} differs between months"))
-        basics = [r["basic"] for r in summary]
-        if len({round(b) for b in basics if b}) > 1:
-            found["consistency"].append(("warn", "Basic changes between months (" + ", ".join(_inr(b) for b in basics) + ") — fine only after an appraisal"))
+        # One pay rise is a normal appraisal; repeated changes or a cut in Basic are not
+        by_month = [r["basic"] for r in sorted(summary, key=lambda r: r["pay_month"] or "") if r["basic"]]
+        steps = [b - a for a, b in zip(by_month, by_month[1:]) if abs(b - a) > 1]
+        if len(steps) > 1 or any(s < 0 for s in steps):
+            found["consistency"].append(("warn", "Basic changes between months (" + ", ".join(_inr(b) for b in by_month) + ") — more than one change, or a cut"))
 
     n = len(slips)
     rules = [
@@ -704,14 +802,14 @@ The salary figures were read from the payslip's text and checked in Python, but 
 # see Python's maths instead of guessing it.
 EXTRACT_PROMPT = """You read Indian salary slips (payslips) for an NBFC's fraud check. The PDF may hold one or several months.
 0. First say what the document is (document_type). Only a monthly salary slip / payslip counts as PAYSLIP — a bank statement, Form 16, offer letter or salary certificate does not. If it isn't a payslip, return an empty payslips list.
-1. For each payslip extract: employer, employee, employee ID, designation, UAN and PF account / member number exactly as printed (empty if not printed), pay month (YYYY-MM), every earning and deduction line for the CURRENT month (ignore YTD/annual columns) with its type, the printed gross earnings, total deductions and net pay (0 if a total isn't printed), and the net pay in words converted to a number (e.g. "Forty Five Thousand Three Hundred Fifty Only" -> 45350; 0 if not printed). Also the attendance days as printed: paid days (days worked / present / payable), total days in the month (working or calendar days) and LOP / absent days — 0 for any that isn't printed.
+1. For each payslip extract: employer, employee, employee ID, designation, UAN and PF account / member number exactly as printed (empty if not printed), pay month (YYYY-MM), every earning and deduction line for the CURRENT month (ignore YTD/annual columns) with its type — when a payslip prints both a standard / rate / fixed column and an actual / earned column, put the earned amount (the one that adds up to gross pay) in amount and the full-month figure in standard; with unpaid (LOP) days the earned amount is the smaller one — the printed gross earnings, total deductions and net pay (0 if a total isn't printed), and the net pay in words converted to a number (e.g. "Forty Five Thousand Three Hundred Fifty Only" -> 45350; 0 if not printed). Also the attendance days as printed: paid days (days worked / present / payable), total days in the month (working or calendar days) and LOP / absent days — 0 for any that isn't printed.
 2. List visual signs of tampering you can actually see: amounts in a different font/size/alignment, uneven spacing, overwritten or blurred numbers, pasted or low-quality logo, misspelt company name, missing employer address. Empty list if none — never guess."""
 
 
 # Default mode: Gemini only gets the redacted salary lines, not the PDF
 EXTRACT_TEXT_PROMPT = """You read the text of Indian salary slips (payslips) for an NBFC's fraud check. Names and ID numbers were removed before you got it — leave those fields empty. The text may hold one or several months.
 First say what the document is (document_type), using the text and the keyword scan of the whole document. Only a monthly salary slip / payslip counts as PAYSLIP — a bank statement, Form 16, offer letter or salary certificate does not. If it isn't a payslip, return an empty payslips list.
-For each payslip extract: pay month (YYYY-MM), every earning and deduction line for the CURRENT month (ignore YTD/annual columns) with its type, the printed gross earnings, total deductions and net pay (0 if a total isn't printed), and the net pay in words converted to a number (0 if not printed). Also the attendance days as printed: paid days (days worked / present / payable), total days in the month (working or calendar days) and LOP / absent days — 0 for any that isn't printed. Text from two-column tables may put an earning and a deduction on the same line — split them correctly."""
+For each payslip extract: pay month (YYYY-MM), every earning and deduction line for the CURRENT month (ignore YTD/annual columns) with its type — when a payslip prints both a standard / rate / fixed column and an actual / earned column, put the earned amount (the one that adds up to gross pay) in amount and the full-month figure in standard; with unpaid (LOP) days the earned amount is the smaller one — the printed gross earnings, total deductions and net pay (0 if a total isn't printed), and the net pay in words converted to a number (0 if not printed). Also the attendance days as printed: paid days (days worked / present / payable), total days in the month (working or calendar days) and LOP / absent days — 0 for any that isn't printed. Text from two-column tables may put an earning and a deduction on the same line — split them correctly."""
 
 
 def _items(kinds: list[str]) -> dict:
@@ -722,9 +820,10 @@ def _items(kinds: list[str]) -> dict:
             "properties": {
                 "name": {"type": "string"},
                 "type": {"type": "string", "enum": kinds},
-                "amount": {"type": "number"},
+                "amount": {"type": "number", "description": "actually paid / earned this month"},
+                "standard": {"type": "number", "description": "full-month standard / rate amount if printed separately, else 0"},
             },
-            "required": ["name", "type", "amount"],
+            "required": ["name", "type", "amount", "standard"],
         },
     }
 
@@ -859,13 +958,17 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
 
     # Gate 1: is this a payslip at all? Clear cases are decided locally — nothing is sent anywhere
     step(22, 28, "Confirming it's a payslip")
-    doc = classify_document(f["text"])
+    # Layout text keeps the page's columns apart; plain extraction can jam a whole table into one
+    # line (seen with Crystal Reports), so read from layout text and fall back to the plain text
+    layout = "\n".join(f["layout_texts"])
+    text = layout if layout.strip() else f["text"]
+    doc = classify_document(text + "\n" + f["text"])
     if doc["verdict"] == "other":
         if doc["other_type"]:
             raise NotPayslipError(doc["other_type"], f"It looks like {_a(doc['other_type'])} (found: {', '.join(doc['other_terms'][:4])}).")
         raise NotPayslipError(None, "No earnings, deductions or net pay found in it.")
 
-    ids = find_ids(f["text"])
+    ids = find_ids(text + "\n" + f["text"])
     # full = PDF to Gemini (paid tier); text = redacted salary lines (default); metadata = scanned PDF, nothing to read
     mode = "full" if GEMINI_SEND_PDF else "text" if f["metadata"]["has_text"] else "metadata"
     result = {
@@ -895,7 +998,7 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
                     EXTRACT_PROMPT, _EXTRACT_SCHEMA,
                 )
             else:
-                result["sent_to_ai"] = redact_for_ai(f["text"])
+                result["sent_to_ai"] = redact_for_ai(text)
                 hints = (f"Keyword scan of the whole document — payslip signs: {', '.join(doc['signs']) or 'none'}; "
                          f"other-document terms: {', '.join(doc['other_terms']) or 'none'}")
                 ext, _ = _gemini([{"text": hints + "\n\nPayslip text:\n" + result["sent_to_ai"]}], EXTRACT_TEXT_PROMPT, _EXTRACT_TEXT_SCHEMA)

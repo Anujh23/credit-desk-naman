@@ -741,45 +741,10 @@ async def api_delete_statement(request: Request, statement_id: int, admin_key: s
         return JSONResponse(content={"error": str(e)}, status_code=500)
 
 
-# ─── PAN Verification Routes ─────────────────────────────────
+# ─── Employment Verification Routes ──────────────────────────
 
 CASHFREE_CLIENT_ID = os.getenv("Client_ID", "").strip()
 CASHFREE_CLIENT_SECRET = os.getenv("Client_Secret", "").strip()
-CASHFREE_PAN_URL = os.getenv(
-    "CASHFREE_PAN_URL",
-    "https://api.cashfree.com/verification/pan/advance",
-).strip()
-
-
-@app.post("/api/verify-pan")
-async def verify_pan(request: Request):
-    """Verify a PAN card using Cashfree PAN Advance (PAN 360) API."""
-    data = await request.json()
-    pan_number = (data.get("pan") or "").strip().upper()
-    if not pan_number or len(pan_number) != 10:
-        return JSONResponse(content={"error": "Invalid PAN number. Must be 10 characters."}, status_code=400)
-    if not CASHFREE_CLIENT_ID or not CASHFREE_CLIENT_SECRET:
-        return JSONResponse(content={"error": "Cashfree credentials not configured on server."}, status_code=500)
-    track(request, "VERIFY_PAN", f"PAN: {pan_number}")
-    verification_id = f"pan-{uuid.uuid4().hex[:16]}"
-    try:
-        resp = requests.post(
-            CASHFREE_PAN_URL,
-            json={"pan": pan_number, "verification_id": verification_id},
-            headers={
-                "x-client-id": CASHFREE_CLIENT_ID,
-                "x-client-secret": CASHFREE_CLIENT_SECRET,
-                "Content-Type": "application/json",
-            },
-            timeout=15,
-        )
-        return JSONResponse(content=resp.json(), status_code=resp.status_code)
-    except requests.exceptions.ConnectionError:
-        return JSONResponse(content={"error": "Cannot connect to PAN verification service."}, status_code=503)
-    except Exception as e:
-        return JSONResponse(content={"error": str(e)}, status_code=500)
-
-
 CASHFREE_EMPLOYMENT_URL = "https://api.cashfree.com/verification/advance-employment"
 
 

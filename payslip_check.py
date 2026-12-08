@@ -2,7 +2,7 @@
 Payslip (salary slip) authenticity check.
 
 Local PDF forensics (software, edit dates, saves, overlays, fonts) + a Gemini verdict:
-GENUINE / PROBABLY_FAKE / FAKE.
+GENUINE / NEEDS_REVIEW / PROBABLY_FAKE / FAKE.
 
 Privacy: Google's free tier says "do not submit personal information". So by
 default Gemini gets (1) file forensics and (2) the payslip's salary lines with
@@ -17,6 +17,7 @@ import calendar
 import io
 import itertools
 import json
+import logging
 import math
 import os
 import re
@@ -31,12 +32,14 @@ from pypdf import PdfReader, PdfWriter
 load_dotenv()  # app.py imports this module before its own load_dotenv() runs
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip()
-# Free tier often returns 503 "high demand" on the main model — fall back to Flash-Lite
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
+# Tried in order until one answers — the free tier often returns 503 "high demand" or hangs.
+# These 3 were the only reliable ones when tested on 2026-12-08 (3.5/3.6/3.7/3.8-flash all hung).
+GEMINI_MODELS = [m.strip() for m in (os.getenv("GEMINI_MODELS") or "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-2.5-flash").split(",") if m.strip()]
 GEMINI_SEND_PDF = os.getenv("GEMINI_SEND_PDF", "0").strip() == "1"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-GEMINI_DEADLINE_S = 75  # per model attempt, then fall back
+GEMINI_DEADLINE_S = 75 if GEMINI_SEND_PDF else 30  # per model, then the next one; a whole PDF takes longer
+
+logger = logging.getLogger(__name__)
 
 
 class PayslipPasswordError(Exception):
@@ -887,7 +890,8 @@ def _post(url: str, payload: dict) -> tuple[int, bytes]:
         return resp.status_code, b"".join(chunks)
 
 
-def _gemini(parts: list[dict], system: str, schema: dict) -> tuple[dict, str]:
+def _gemini(parts: list[dict], system: str, schema: dict, prefer: str | None = None) -> tuple[dict, str]:
+    """Ask each model in turn, starting with `prefer`. Returns (answer, model that gave it)."""
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
         "contents": [{"role": "user", "parts": parts}],
@@ -897,24 +901,24 @@ def _gemini(parts: list[dict], system: str, schema: dict) -> tuple[dict, str]:
             "thinkingConfig": {"thinkingLevel": "low"},
         },
     }
-    last_err = None
-    for model in dict.fromkeys([GEMINI_MODEL, GEMINI_FALLBACK_MODEL]):
+    errors = []
+    for model in dict.fromkeys([prefer or GEMINI_MODELS[0], *GEMINI_MODELS]):
         try:
             status, body = _post(GEMINI_URL.format(model=model), payload)
+            if status < 400:
+                cand = (json.loads(body).get("candidates") or [{}])[0]
+                text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []) if not p.get("thought"))
+                return json.loads(text), model
+            err = f"busy ({status})" if status in (429, 500, 502, 503, 504) else f"error {status}"
+            # Google's error text can contain the API key — keep it out of the log and the UI
+            detail = body[:300].decode("utf-8", "ignore").replace(GEMINI_API_KEY, "***")
         except (requests.exceptions.RequestException, urllib3.exceptions.HTTPError) as e:
-            last_err = f"Gemini {model} unreachable ({type(e).__name__})"
-            continue
-        if status in (429, 500, 503):
-            last_err = f"Gemini {model} busy ({status})"
-            continue
-        if status >= 400:
-            raise RuntimeError(f"Gemini {model} error {status}: {body[:200].decode('utf-8', 'ignore')}")
-        cand = (json.loads(body).get("candidates") or [{}])[0]
-        text = "".join(p.get("text", "") for p in cand.get("content", {}).get("parts", []) if not p.get("thought"))
-        if not text:
-            raise RuntimeError(f"Gemini returned no answer ({cand.get('finishReason', 'unknown')})")
-        return json.loads(text), model
-    raise RuntimeError(last_err or "Gemini unavailable")
+            err, detail = "no response", type(e).__name__
+        except ValueError as e:  # empty or cut-off answer
+            err, detail = "unreadable answer", str(e)
+        errors.append(f"{model}: {err}")
+        logger.warning("Gemini %s %s: %s", model, err, detail)
+    raise RuntimeError("; ".join(errors))
 
 
 def _evidence_for_ai(m: dict, checks: list[dict]) -> dict:
@@ -983,6 +987,7 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
     }
 
     content_checks = []
+    used = None  # model that answered step 1 — asked first in step 2
     if GEMINI_API_KEY and mode != "metadata":
         # Step 1: Gemini structures the salary figures, Python checks the maths and the payroll rules
         step(30, 64, "Reading the salary figures (AI)")
@@ -992,7 +997,7 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
                     buf = io.BytesIO()
                     PdfWriter(clone_from=reader).write(buf)
                     pdf_bytes = buf.getvalue()
-                ext, _ = _gemini(
+                ext, used = _gemini(
                     [{"inline_data": {"mime_type": "application/pdf", "data": base64.b64encode(pdf_bytes).decode()}},
                      {"text": "Read this payslip PDF."}],
                     EXTRACT_PROMPT, _EXTRACT_SCHEMA,
@@ -1001,7 +1006,7 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
                 result["sent_to_ai"] = redact_for_ai(text)
                 hints = (f"Keyword scan of the whole document — payslip signs: {', '.join(doc['signs']) or 'none'}; "
                          f"other-document terms: {', '.join(doc['other_terms']) or 'none'}")
-                ext, _ = _gemini([{"text": hints + "\n\nPayslip text:\n" + result["sent_to_ai"]}], EXTRACT_TEXT_PROMPT, _EXTRACT_TEXT_SCHEMA)
+                ext, used = _gemini([{"text": hints + "\n\nPayslip text:\n" + result["sent_to_ai"]}], EXTRACT_TEXT_PROMPT, _EXTRACT_TEXT_SCHEMA)
 
             # Gate 2: when the keyword scan was unsure, the AI's reading of the document decides
             ai_type = ext.get("document_type")
@@ -1046,7 +1051,7 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
         try:
             system = REVIEW_PROMPT + {"full": "", "text": TEXT_PROMPT_EXTRA, "metadata": METADATA_PROMPT_EXTRA}[mode]
             evidence = _evidence_for_ai(f["metadata"], checks)
-            ai, model = _gemini([{"text": "Evidence:\n" + json.dumps(evidence, indent=1)}], system, _REVIEW_SCHEMA)
+            ai, model = _gemini([{"text": "Evidence:\n" + json.dumps(evidence, indent=1)}], system, _REVIEW_SCHEMA, prefer=used)
             result["ai"] = {**ai, "model": model}
         except Exception as e:
             result["ai_error"] = str(e)
@@ -1055,6 +1060,12 @@ def check_payslip(pdf_bytes: bytes, password: str = "", filename: str = "", prog
     verdict = _rule_verdict(checks, bool(f["unlocked"]))
     if result["ai"] and _RANK[result["ai"]["verdict"]] > _RANK[verdict]:
         verdict = result["ai"]["verdict"]
+    # Never call a payslip genuine when nobody checked its salary figures (AI busy, no key, scanned PDF)
+    result["figures_checked"] = any(s["gross"] and s["net_pay"] for s in slips)
+    if verdict == "GENUINE" and not result["figures_checked"]:
+        verdict = "NEEDS_REVIEW"
+    # Busy clears by itself, so the UI offers "Try again"; a bad or missing key does not
+    result["ai_busy"] = any(w in (result["ai_error"] or "") for w in ("busy", "no response", "unreadable answer"))
     result["checks"] = checks
     result["verdict"] = verdict
     step(100, 100, "Done")

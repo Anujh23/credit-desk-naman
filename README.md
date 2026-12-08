@@ -32,7 +32,8 @@ DATABASE_URL=<your_postgresql_url>
 
 # Payslip Check (optional — without a key the verdict comes from file checks only)
 GEMINI_API_KEY=<from aistudio.google.com>
-GEMINI_MODEL=gemini-3.8-flash                # falls back to gemini-3.5-flash-lite when busy
+# GEMINI_MODELS=a,b,c                        # optional — models tried in order when one is busy (default: gemini-3.5-flash-lite,
+                                             # gemini-3.1-flash-lite, gemini-2.5-flash)
 GEMINI_SEND_PDF=0                            # 0 = Gemini gets only the salary lines, names/IDs removed (free tier OK).
                                              # 1 = Gemini gets the whole PDF (adds a visual check). Set to 1 ONLY
                                              # after enabling billing — the free tier forbids personal data.

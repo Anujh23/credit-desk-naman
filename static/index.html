@@ -4030,6 +4030,27 @@ async function verifyDomain() {
       return;
     }
 
+    // Credit Desk's own rules (domain_rules.py) run before Harbor.
+    // reject = generic / disposable provider or staffing company: Harbor was not called.
+    // review = warning shown on top of Harbor's verdict.
+    const lc = d.local_check || null;
+    if (lc && lc.level === 'reject') {
+      let h = '<div style="padding:16px;background:#fef2f2;border:1px solid #fecaca;border-radius:10px;max-width:560px;box-sizing:border-box;">';
+      h += '<div style="font-weight:800;color:#991b1b;font-size:16px;"><i class="fa-solid fa-ban"></i> Rejected — ' + esc(lc.title) + '</div>';
+      h += '<div style="margin-top:10px;font-size:13px;color:#334155;line-height:1.5;">' + esc(lc.reason) + '</div>';
+      h += '<table style="width:100%;border-collapse:collapse;margin-top:12px;">';
+      [['Email', d.email], ['Company', d.company], ['Domain', d.domain], ['Matched', lc.matched]].forEach(function(r) {
+        if (r[1]) h += '<tr><td style="padding:5px 0;color:#475569;font-weight:600;width:150px;font-size:13px;">' + r[0] + '</td><td style="padding:5px 0;color:#1e293b;font-weight:700;font-size:13px;word-break:break-word;">' + esc(r[1]) + '</td></tr>';
+      });
+      h += '</table>';
+      h += '</div>';
+      resultDiv.innerHTML = h;
+      return;
+    }
+    // Harbor says personal provider but our lists missed it: treat it the same as a review hit
+    const warn = (lc && lc.level === 'review') ? lc
+               : (d.is_free ? { title: 'Personal email provider', reason: 'Harbor lists this domain as a personal email provider, not a company email. Ask for the official work email.' } : null);
+
     // A domain younger than 1 year is a hard red flag — it OVERRIDES the API verdict.
     // A brand-new domain that matches a company name is exactly what a fake employer looks like.
     const ageDays = (d.domain_info && typeof d.domain_info.age_days === 'number') ? d.domain_info.age_days : null;
@@ -4039,6 +4060,7 @@ async function verifyDomain() {
     const verdict = (d.verdict || 'UNKNOWN').toUpperCase();
     let theme;
     if (newDomain) theme = { bg:'#fef2f2', bd:'#fecaca', fg:'#991b1b', ic:'fa-triangle-exclamation', label:'High Risk — New Domain' };
+    else if (warn && (verdict === 'AUTHENTIC' || verdict === 'REVIEW')) theme = { bg:'#fffbeb', bd:'#fde68a', fg:'#92400e', ic:'fa-circle-exclamation', label:'Needs Review — ' + esc(warn.title) };
     else if (verdict === 'AUTHENTIC') theme = { bg:'#f0fdf4', bd:'#bbf7d0', fg:'#065f46', ic:'fa-circle-check', label:'Authentic' };
     else if (verdict === 'REVIEW') theme = { bg:'#fffbeb', bd:'#fde68a', fg:'#92400e', ic:'fa-circle-exclamation', label:'Needs Review' };
     else theme = { bg:'#fef2f2', bd:'#fecaca', fg:'#991b1b', ic:'fa-triangle-exclamation', label:verdict === 'UNKNOWN' ? 'Unknown' : 'Suspicious' };
@@ -4070,6 +4092,11 @@ async function verifyDomain() {
     if (newDomain) {
       const ageTxt = ageDays < 31 ? (ageDays + ' day' + (ageDays === 1 ? '' : 's')) : (d.domain_info.age_readable || (ageDays + ' days'));
       html += '<div style="margin-top:12px;padding:11px 13px;background:#fef2f2;border:1px solid #fecaca;border-left:4px solid #dc2626;border-radius:8px;color:#991b1b;font-size:13px;font-weight:600;line-height:1.5;"><i class="fa-solid fa-flag" style="margin-right:6px;"></i>RED FLAG: domain is only ' + ageTxt + ' old (less than 1 year). Even though it matches the company name, a newly registered domain is a common sign of a shell or fake employer — verify carefully.</div>';
+    }
+
+    // Warning from our own lists (or Harbor's is_free) — explains the Needs Review verdict above
+    if (warn) {
+      html += '<div style="margin-top:12px;padding:11px 13px;background:#fffbeb;border:1px solid #fde68a;border-left:4px solid #d97706;border-radius:8px;color:#92400e;font-size:13px;font-weight:600;line-height:1.5;"><i class="fa-solid fa-circle-exclamation" style="margin-right:6px;"></i>' + esc(warn.reason) + '</div>';
     }
 
     // Checked details

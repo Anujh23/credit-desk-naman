@@ -1339,6 +1339,15 @@ def verify_user(username: str, password: str) -> Optional[Dict[str, Any]]:
             return None
 
 
+def get_user(username: str) -> Optional[Dict[str, Any]]:
+    """Return {username, role} if the user still exists, else None (used by token refresh)."""
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT username, role FROM users WHERE username = %s", (username,))
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
 def log_activity(username: str, action: str, details: str = None, ip_address: str = None):
     """Log user activity."""
     with get_db_connection() as conn:

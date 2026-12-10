@@ -2006,6 +2006,38 @@ window.fetch = async function(url, opts) {
   return res;
 };
 
+// Sliding session: while the CM is clicking/typing, swap the login token for a fresh
+// 12h one once it is 30 min old. An active CM is never logged out; 12h idle still is.
+const TOKEN_REFRESH_AFTER_MS = 30 * 60 * 1000;
+let _tokenRefreshing = false, _lastTokenCheck = 0;
+function tokenIssuedAtMs(token) {
+  try { return JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).iat * 1000; }
+  catch (e) { return 0; }
+}
+async function maybeRefreshToken() {
+  const now = Date.now();
+  if (_tokenRefreshing || now - _lastTokenCheck < 60 * 1000) return;  // check at most once a minute
+  _lastTokenCheck = now;
+  const token = sessionStorage.getItem('jwt');
+  if (!token || now - tokenIssuedAtMs(token) < TOKEN_REFRESH_AFTER_MS) return;
+  _tokenRefreshing = true;
+  try {
+    const res = await _origFetch('/api/auth/refresh', { method: 'POST', headers: { 'Authorization': 'Bearer ' + token } });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.token) sessionStorage.setItem('jwt', data.token);
+    } else if (res.status === 401) {  // token already expired, or member removed
+      sessionStorage.removeItem('jwt');
+      currentUser = null;
+      showLogin();
+      $('loginErrorMsg').textContent = 'Session expired. Please sign in again.';
+      $('loginError').classList.add('visible');
+    }
+  } catch (e) { /* network blip: try again on the next click */ }
+  finally { _tokenRefreshing = false; }
+}
+['click', 'keydown'].forEach(function(ev) { document.addEventListener(ev, maybeRefreshToken, { passive: true }); });
+
 // ── Globals ──
 let AA = { token: '', consentHandle: '', consentId: '', custId: '', sessionId: '', csCurrentStep: 1, fiCurrentStep: 1, failedAccounts: [], pendingAccounts: [], readyAccounts: [], parentFailed: false };
 let fetchedAccounts = [];
@@ -3998,6 +4030,24 @@ document.getElementById('emp-input').addEventListener('keydown', function(e) {
   if (e.key === 'Enter') verifyEmployment();
 });
 
+// The preview iframe can't send the login token, so /api/site-proxy (behind login) would
+// answer 401 "Session expired". Fetch the page with the token instead and hand the HTML
+// to the sandboxed iframe via srcdoc. The proxy's <base href> keeps the site's assets loading.
+async function loadSitePreview(url) {
+  const frame = document.getElementById('dv-site-frame');
+  if (!frame) return;
+  const msg = function(t) { return '<div style="font:14px system-ui,sans-serif;padding:24px;color:#64748b;text-align:center;">' + t + '</div>'; };
+  frame.srcdoc = msg('Loading preview…');
+  try {
+    const res = await fetch('/api/site-proxy?url=' + encodeURIComponent(url), { headers: authHeaders() });
+    if (res.status === 401) return;  // the global 401 guard already shows the login screen
+    const html = await res.text();
+    if (frame.isConnected) frame.srcdoc = html;  // skip if the CM already ran another check
+  } catch (e) {
+    if (frame.isConnected) frame.srcdoc = msg('Could not load the preview. Use the <b>Open</b> button.');
+  }
+}
+
 async function verifyDomain() {
   const email = document.getElementById('dv-email').value.trim();
   const company = document.getElementById('dv-company').value.trim();
@@ -4152,7 +4202,7 @@ async function verifyDomain() {
               '<a href="' + safeUrl + '" target="_blank" rel="noopener noreferrer" style="font-size:12px; color:#2563eb; text-decoration:none; font-weight:700; white-space:nowrap;"><i class="fa-solid fa-arrow-up-right-from-square"></i> Open</a>' +
             '</div>' +
             '<div style="flex:1 1 auto; min-height:420px; background:#fff;">' +
-              '<iframe src="/api/site-proxy?url=' + encodeURIComponent(url) + '" title="Company website preview" referrerpolicy="no-referrer" sandbox="allow-scripts allow-popups allow-forms" style="width:100%; height:100%; border:0; display:block; background:#fff;"></iframe>' +
+              '<iframe id="dv-site-frame" title="Company website preview" referrerpolicy="no-referrer" sandbox="allow-scripts allow-popups allow-forms" style="width:100%; height:100%; border:0; display:block; background:#fff;"></iframe>' +
             '</div>' +
             '<div style="padding:7px 12px; font-size:11px; color:#94a3b8; background:#f8fafc; border-top:1px solid #e2e8f0;"><i class="fa-solid fa-circle-info"></i> Live view (loaded via our server). App-style sites (infosys, banks) may render partially — click <b>Open</b> for the real site.</div>' +
           '</div>' +
@@ -4164,6 +4214,7 @@ async function verifyDomain() {
         '<div style="flex:1 1 380px; min-width:300px; max-width:560px;">' + html + '</div>' +
         sitePanel +
       '</div>';
+    if (d.domain) loadSitePreview('https://' + d.domain);
   } catch(e) {
     resultDiv.innerHTML = '<div style="padding:10px;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;color:#991b1b;font-size:13px;">Error: ' + e.message + '</div>';
   } finally {

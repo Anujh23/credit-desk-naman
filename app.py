@@ -28,7 +28,7 @@ from domain_rules import check_domain
 from payslip_check import check_payslip, PayslipPasswordError, NotPayslipError
 from database import (search_customer, list_products, process_uploaded_files,
                        save_bank_statement, search_bank_statements, get_bank_statement, delete_bank_statement,
-                       calculate_behavior_score, init_db, verify_user, log_activity,
+                       calculate_behavior_score, init_db, verify_user, get_user, log_activity,
                        insert_credit_analysis, update_credit_analysis_pd)
 
 load_dotenv()
@@ -151,6 +151,29 @@ async def auth_login(request: Request):
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
     log_activity(username, "LOGIN", "JWT login", request.client.host if request.client else None)
     return {"token": token, "username": user["username"], "role": user["role"]}
+
+
+@app.post("/api/auth/refresh")
+async def auth_refresh(request: Request):
+    """Sliding session: swap a still-valid token for a fresh JWT_EXPIRY_HOURS one.
+
+    The frontend calls this while the CM is active (token older than 30 min), so
+    an active user is never logged out; only JWT_EXPIRY_HOURS of inactivity is.
+    enforce_login has already rejected missing/expired tokens. A member removed
+    from the users table gets 401 here and the frontend logs them out.
+    """
+    username = get_current_user(request)
+    user = get_user(username)
+    if not user:
+        return JSONResponse(content={"error": "Session expired. Please log in again."}, status_code=401)
+    now = datetime.now(timezone.utc)
+    token = jwt.encode({
+        "sub": user["username"],
+        "role": user["role"],
+        "exp": now + timedelta(hours=JWT_EXPIRY_HOURS),
+        "iat": now,
+    }, JWT_SECRET, algorithm="HS256")
+    return {"token": token}
 
 
 @app.post("/api/auth/verify")

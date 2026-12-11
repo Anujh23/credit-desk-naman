@@ -2,16 +2,19 @@
 
 check_domain(email, company) returns None (no rule hit: go to Harbor) or a dict:
     level   "reject" -> show a red result and skip Harbor (no ₹2 charge)
-            "review" -> still call Harbor, but never show it as Authentic
-    rule    "disposable" | "generic" | "staffing" | "free_list" | "staffing_keyword"
+            "review" -> still call Harbor, show an amber warning, never Authentic
+    rule    "disposable" | "generic" (reject)
+            | "staffing" | "watch_employer" | "free_list" | "staffing_keyword" (review)
     title   short label for the verdict header
     reason  one or two sentences for the credit manager
     matched the list entry or firm that matched
 
 Lists live in domain_lists/ (generic providers are hand-checked; the free and
-disposable lists are public lists, see each file's header). Staffing firms are
-below in STAFFING_FIRMS. Credit policy: loans to manpower / HR / recruitment
-company employees are rejected.
+disposable lists are public lists, see each file's header).
+
+Policy (2026-12-11): only free / disposable email providers are rejected.
+Manpower / HR / recruitment firms (STAFFING_FIRMS) and the employers the credit
+team listed (WATCH_EMPLOYERS) are a watch list: the CM gets a warning.
 """
 import re
 from pathlib import Path
@@ -42,7 +45,7 @@ FREE_LIST = _load("free_email_domains.txt")
 # third-party listings. Ontrack HR's domain could not be confirmed, so it is
 # matched by name only.
 STAFFING_FIRMS = [
-    ("TeamLease Services", ["teamlease.com"], ["teamlease"]),
+    ("TeamLease Services", ["teamlease.com"], ["teamlease", "team lease"]),
     ("Quess Corp", ["quesscorp.com"], ["quess"]),
     ("Randstad India", ["randstad.in"], ["randstad"]),
     ("Adecco India", ["adecco.com", "adecco.co.in"], ["adecco"]),
@@ -69,12 +72,40 @@ STAFFING_FIRMS = [
     ("Xpheno", ["xpheno.com"], ["xpheno"]),
 ]
 
-_STAFFING_BY_DOMAIN = {d: name for name, domains, _ in STAFFING_FIRMS for d in domains}
-_STAFFING_DOMAINS = frozenset(_STAFFING_BY_DOMAIN)
-_STAFFING_PHRASES = [
-    (re.compile(r"\b" + re.escape(p) + r"\b"), name)
-    for name, _, phrases in STAFFING_FIRMS for p in phrases
+# Employers from the credit team's list (CM list, 2026-12-10). These are not
+# staffing firms, so the warning text stays neutral. Adecco and TeamLease from the
+# same list are in STAFFING_FIRMS. Only Exela and Zen3 could be found online
+# (domains checked: both receive mail); the rest are matched by company name only.
+# (display name, email/website domains, regex patterns run on the normalised name:
+# lower case, punctuation and pvt / ltd / private / limited / M/s removed)
+WATCH_EMPLOYERS = [
+    ("Richemed Biolabs", [], [r"\brichemed\b", r"\briche med biolabs?\b"]),
+    ("Tech 4 Enterprises", [], [r"\btech ?4 enterprises?\b"]),
+    ("Exotic Aspire", [], [r"\bexotic aspire\b"]),
+    ("Zen3 Information / Zen3 Infosolutions", ["zen3tech.com"], [r"\bzen3\b", r"\bzen 3 info"]),
+    # Name is too generic for a partial match: only the exact name is flagged
+    ("Infotech Technology", [], [r"^infotech technolog(y|ies)$"]),
+    ("GDH Digital", [], [r"\bgdh digital\b"]),
+    ("Dark Horse Enterprises", [], [r"\bdark ?horse enterprises?\b"]),
+    ("Exela Technologies", ["exelatech.com"], [r"\bexela\b"]),
+    ("Axle Information Technology Services", [], [r"\baxle information\b"]),
 ]
+
+
+def _index(rows, plain_phrases: bool):
+    """-> ({domain: firm}, frozenset of domains, [(compiled name pattern, firm)])."""
+    by_domain = {d: name for name, domains, _ in rows for d in domains}
+    patterns = [
+        (re.compile(r"\b" + re.escape(p) + r"\b" if plain_phrases else p), name)
+        for name, _, pats in rows for p in pats
+    ]
+    return by_domain, frozenset(by_domain), patterns
+
+
+_STAFFING = _index(STAFFING_FIRMS, plain_phrases=True)
+_WATCH = _index(WATCH_EMPLOYERS, plain_phrases=False)
+_NAME_NOISE = {"pvt", "pvtltd", "private", "ltd", "limited", "llp", "opc", "the"}
+_CHECK_EMPLOYMENT = "Verify employment with UAN and payslip before approving."
 
 # Words that suggest a staffing firm we don't know by name: a warning, not a reject
 _STAFFING_WORDS_IN_DOMAIN = ("manpower", "staffing", "recruit", "placement")
@@ -102,17 +133,31 @@ def _clean_domain(text: str) -> str:
     return t.strip(".")
 
 
-def _staffing_in_company(company: str):
+def _norm_company(name: str) -> str:
+    """'M/s. Team-Lease Pvt. Ltd.' -> 'team lease'."""
+    words = re.sub(r"[^a-z0-9]+", " ", (name or "").lower()).split()
+    if words[:2] == ["m", "s"]:
+        words = words[2:]
+    return " ".join(w for w in words if w not in _NAME_NOISE)
+
+
+def _match(domain: str, company: str, index):
+    """First firm in an _index() hit by the email domain, a domain typed in the
+    Company field, or the company name: (firm, how it matched) or None."""
+    by_domain, domains, patterns = index
+    hit = _first_hit(domain, domains)
+    if hit:
+        return by_domain[hit], f"{hit} belongs to {by_domain[hit]}"
     if not company:
         return None
     dom = _clean_domain(company)
-    hit = _first_hit(dom, _STAFFING_DOMAINS) if "." in dom else None
+    hit = _first_hit(dom, domains) if "." in dom else None
     if hit:
-        return _STAFFING_BY_DOMAIN[hit], hit
-    text = company.lower()
-    for rx, name in _STAFFING_PHRASES:
+        return by_domain[hit], f"The company entered ({hit}) is {by_domain[hit]}"
+    text = _norm_company(company)
+    for rx, name in patterns:
         if rx.search(text):
-            return name, company.strip()
+            return name, f"The company entered ({company.strip()}) matches {name}"
     return None
 
 
@@ -134,21 +179,21 @@ def check_domain(email: str, company: str = ""):
                 "reason": f"Anyone can open an account on {hit}, so this is not a company email "
                           "and does not prove employment. Ask for the official work email."}
 
-    hit = _first_hit(domain, _STAFFING_DOMAINS)
-    if hit:
-        firm = _STAFFING_BY_DOMAIN[hit]
-        return {"level": "reject", "rule": "staffing", "matched": firm,
-                "title": "Manpower / staffing company",
-                "reason": f"{hit} belongs to {firm}, a manpower / HR / recruitment company. "
-                          "Credit policy: loans to manpower company employees are rejected."}
-
-    found = _staffing_in_company(company)
+    # Warnings only from here on (amber, Harbor still called)
+    found = _match(domain, company, _STAFFING)
     if found:
-        firm, what = found
-        return {"level": "reject", "rule": "staffing", "matched": firm,
+        firm, how = found
+        return {"level": "review", "rule": "staffing", "matched": firm,
                 "title": "Manpower / staffing company",
-                "reason": f"The company entered ({what}) is {firm}, a manpower / HR / recruitment company. "
-                          "Credit policy: loans to manpower company employees are rejected."}
+                "reason": f"{how}, a manpower / HR / recruitment company on the credit team's "
+                          f"watch list. {_CHECK_EMPLOYMENT}"}
+
+    found = _match(domain, company, _WATCH)
+    if found:
+        firm, how = found
+        return {"level": "review", "rule": "watch_employer", "matched": firm,
+                "title": "Employer on watch list",
+                "reason": f"{how}, which is on the credit team's watch list. {_CHECK_EMPLOYMENT}"}
 
     hit = _first_hit(domain, FREE_LIST)
     if hit:
@@ -165,7 +210,7 @@ def check_domain(email: str, company: str = ""):
     if word:
         return {"level": "review", "rule": "staffing_keyword", "matched": word,
                 "title": "May be a staffing company",
-                "reason": f"The domain or company name contains \"{word}\". If the employer is a manpower / "
-                          "HR / recruitment company, credit policy is to reject."}
+                "reason": f"The domain or company name contains \"{word}\", so the employer may be a "
+                          f"manpower / HR / recruitment company (watch list). {_CHECK_EMPLOYMENT}"}
 
     return None

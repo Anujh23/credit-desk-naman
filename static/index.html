@@ -1483,18 +1483,18 @@
 
     <!-- ═══════════ PAGE: Liveness Check ═══════════ -->
     <div class="page" id="page-liveness">
-      <div class="page-header"><h2>Liveness Check</h2><p>Share this link with the customer to capture a live selfie with geo-tagged location</p></div>
+      <div class="page-header"><h2>Liveness Check</h2><p>Send this link to the customer to get a live selfie with their location printed on it</p></div>
       <div class="card" style="max-width:760px;">
         <div class="card-title"><div class="icon"><i class="fa-solid fa-street-view"></i></div> Customer Liveness Link</div>
-        <label class="fl" style="display:block; margin-bottom:7px;">Shareable Link</label>
+        <label class="fl" for="lv-link" style="display:block; margin-bottom:7px;">Shareable Link</label>
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
-          <input type="text" id="lv-link" class="fi" value="https://reliable-torte-2d9163.netlify.app/" readonly onclick="this.select()" style="flex:1; min-width:260px;" />
+          <input type="text" id="lv-link" class="fi" readonly onclick="this.select()" style="flex:1 1 100%;" />
           <button class="btn btn-blue" style="max-width:140px; white-space:nowrap;" onclick="copyLivenessLink(this)"><i class="fa-solid fa-copy btn-icon"></i> Copy Link</button>
           <a class="btn btn-green" id="lv-wa" target="_blank" rel="noopener" style="max-width:200px; white-space:nowrap; text-decoration:none;"><i class="fa-brands fa-whatsapp btn-icon"></i> Share on WhatsApp</a>
-          <a class="btn btn-amber" href="https://reliable-torte-2d9163.netlify.app/" target="_blank" rel="noopener" style="max-width:120px; white-space:nowrap; text-decoration:none;"><i class="fa-solid fa-up-right-from-square btn-icon"></i> Open</a>
+          <a class="btn btn-amber" id="lv-open" target="_blank" rel="noopener" style="max-width:120px; white-space:nowrap; text-decoration:none;"><i class="fa-solid fa-up-right-from-square btn-icon"></i> Open</a>
         </div>
         <div style="margin-top:16px; padding:9px 14px; background:#eff6ff; border-left:3px solid #3b82f6; border-radius:8px; font-size:12.5px; color:#1e40af; line-height:1.6;">
-          <strong>How it works:</strong> The customer opens the link on their phone, allows camera and location access, and captures a live selfie. The photo is geo-tagged with their current location for verification.
+          <strong>How it works:</strong> The customer opens the link on their phone, allows camera and location, switches to the front camera and takes a selfie. The map, address, date and time are printed on the photo.
         </div>
       </div>
     </div>
@@ -4757,9 +4757,15 @@ function verifyPayslipUan(uan) {
 }
 
 // ════════════ Liveness Check ════════════
-const LIVENESS_LINK = 'https://reliable-torte-2d9163.netlify.app/';
+const LIVENESS_LINK = 'https://namanlocationverify.netlify.app/';
+document.getElementById('lv-link').value = LIVENESS_LINK;
+document.getElementById('lv-open').href = LIVENESS_LINK;
+// The page opens on the back camera, so the message tells the customer to switch
 document.getElementById('lv-wa').href = 'https://wa.me/?text=' + encodeURIComponent(
-  'Hello! To complete your loan verification, please open this link on your phone and capture a live selfie (allow camera and location access when asked): ' + LIVENESS_LINK);
+  'Hello! To complete your loan verification, please open this link on your phone: ' + LIVENESS_LINK + '\n\n' +
+  '1. Tap Open camera, and allow camera and location\n' +
+  '2. Tap the switch camera button and take a selfie\n' +
+  '3. Tap Share on WhatsApp and send the photo to me');
 function copyLivenessLink(btn) {
   navigator.clipboard.writeText(LIVENESS_LINK).then(() => {
     const orig = btn.innerHTML;
